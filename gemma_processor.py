@@ -4,6 +4,7 @@
 # Blog: 9000+ character SEO content with 11 mandatory sections
 
 import io
+import os
 import re
 import json
 import time
@@ -13,6 +14,10 @@ import requests
 from typing import Optional
 
 logger = logging.getLogger("gemma_processor")
+
+
+class _ContextLengthError(Exception):
+    """Raised when Ollama rejects a prompt for exceeding the model context length."""
 
 # Browser-like headers (used as HTTP-level fallback)
 _PDF_HEADERS = {
@@ -67,7 +72,7 @@ def _repair_json(raw: str) -> Optional[dict]:
 def _download_with_curl_cffi(
     url: str,
     headers: dict,
-    timeout: int = 60,
+    timeout: int = 25,
 ) -> Optional[bytes]:
     """
     Download using curl_cffi which impersonates Chrome TLS fingerprint.
@@ -103,7 +108,7 @@ def _download_with_curl_cffi(
 def _download_with_requests(
     url: str,
     headers: dict,
-    timeout: int = 60,
+    timeout: int = 25,
 ) -> Optional[bytes]:
     """Standard requests download (HTTP/1.1). Works for most servers."""
     try:
@@ -354,29 +359,64 @@ Write the full blog post now. It MUST be at least 9000 characters:"""
                 },
                 timeout=timeout,
             )
+            if resp.status_code == 400 and (
+                "context length" in resp.text.lower() or "prompt is longer" in resp.text.lower()
+            ):
+                raise _ContextLengthError(resp.text)
             resp.raise_for_status()
             return resp.json().get("response", "").strip()
+        except _ContextLengthError:
+            raise
         except Exception as exc:
             logger.error(f"\u274c Ollama call failed: {exc}")
             return None
+
+    @staticmethod
+    def _smart_trim(content: str, max_chars: int) -> str:
+        """Keep beginning (~75%) + end (~25%) so vacancy tables and dates/how-to-apply both survive."""
+        if len(content) <= max_chars:
+            return content
+        head_len = int(max_chars * 0.75)
+        tail_len = max_chars - head_len
+        return f"{content[:head_len]}\n\n[...middle pages omitted to fit context window...]\n\n{content[-tail_len:]}"
 
     def extract_fields(
         self,
         content: str,
         content_label: str = "HTML Text",
     ) -> Optional[dict]:
-        """Extract structured job fields. Full content passed — no truncation."""
-        prompt = self.EXTRACT_PROMPT.format(
-            content_label=content_label,
-            content=content,
-        )
-        raw = self._call_ollama(prompt, temperature=0.1, num_ctx=32768, timeout=180)
+        """Extract structured job fields, shrinking input automatically if Ollama hits context limit."""
+        initial_cap = int(os.getenv("OLLAMA_EXTRACT_MAX_CHARS", "14000"))
+        caps = [c for c in (initial_cap, 8000, 4500, 2500) if c <= initial_cap]
+        if not caps:
+            caps = [initial_cap]
+
+        raw = None
+        used_chars = len(content)
+        for cap in caps:
+            trimmed = self._smart_trim(content, cap)
+            used_chars = len(trimmed)
+            prompt = self.EXTRACT_PROMPT.format(
+                content_label=content_label,
+                content=trimmed,
+            )
+            try:
+                raw = self._call_ollama(prompt, temperature=0.1, num_ctx=32768, timeout=180)
+                break
+            except _ContextLengthError:
+                logger.warning(
+                    f"⚠️  Prompt ({used_chars} chars) exceeded Ollama context limit — retrying smaller..."
+                )
+                continue
+
         if not raw:
             return None
 
         result = _repair_json(raw)
         if result:
-            logger.info(f"\u2713 LLM extracted {len(result)} fields from {content_label}")
+            logger.info(
+                f"\u2713 LLM extracted {len(result)} fields from {content_label} ({used_chars} chars)"
+            )
         else:
             logger.error(f"Failed to parse LLM JSON: {raw[:300]}")
         return result
@@ -384,11 +424,16 @@ Write the full blog post now. It MUST be at least 9000 characters:"""
     def generate_blog(self, job_data: dict) -> Optional[str]:
         """Generate a 9000+ character SEO blog post. Uses 360 s timeout."""
         job_summary = json.dumps(job_data, ensure_ascii=False, indent=2)
-        prompt = self.BLOG_PROMPT.format(job_data=job_summary[:3000])
+        blog = None
+        for summary_cap in (3000, 1800, 1000):
+            prompt = self.BLOG_PROMPT.format(job_data=job_summary[:summary_cap])
+            try:
+                blog = self._call_ollama(prompt, temperature=0.7, num_ctx=32768, timeout=360)
+                break
+            except _ContextLengthError:
+                logger.warning(f"⚠️  Blog prompt ({summary_cap} chars) exceeded context limit — retrying smaller...")
+                continue
 
-        blog = self._call_ollama(
-            prompt, temperature=0.7, num_ctx=32768, timeout=360
-        )
         if not blog:
             return None
 
@@ -406,11 +451,14 @@ Write the full blog post now. It MUST be at least 9000 characters:"""
                 f"Current blog:\n{blog}\n\n"
                 f"Expanded blog (must be 9000+ characters):"
             )
-            expanded = self._call_ollama(
-                expand_prompt, temperature=0.6, num_ctx=32768, timeout=360
-            )
-            if expanded and len(expanded) > len(blog):
-                logger.info(f"\u2713 Blog expanded to {len(expanded)} chars")
-                return expanded
+            try:
+                expanded = self._call_ollama(
+                    expand_prompt, temperature=0.6, num_ctx=32768, timeout=360
+                )
+                if expanded and len(expanded) > len(blog):
+                    logger.info(f"\u2713 Blog expanded to {len(expanded)} chars")
+                    return expanded
+            except _ContextLengthError:
+                logger.warning("⚠️  Blog expansion exceeded context limit — keeping initial blog")
 
         return blog

@@ -156,6 +156,13 @@ class SmartJobProcessor:
         logger.info(SEP)
         llm_fields = self.llm.extract_fields(llm_content, content_label)
 
+        if not llm_fields and content_label == "PDF Text":
+            logger.warning("⚠️  PDF LLM extraction failed — falling back to HTML Text extraction...")
+            html_fallback = _sanitize_for_llm(_extract_raw_text(html_content))
+            if html_fallback:
+                content_label = "HTML Text"
+                llm_fields = self.llm.extract_fields(html_fallback, content_label)
+
         if llm_fields:
             logger.info(f"\u2713 LLM extracted ALL fields from {content_label}")
             logger.info(f"   Extracted {len(llm_fields)} fields")
