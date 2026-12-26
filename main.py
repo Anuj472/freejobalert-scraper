@@ -17,6 +17,7 @@ from config import Config
 from scraper import FreeJobAlertScraper
 from supabase_client import SupabaseClient
 from gdrive_uploader import GoogleDriveUploader
+from indexing_notifier import notify_new_job
 
 # Configure logging with UTF-8 encoding for Windows
 logging.basicConfig(
@@ -65,13 +66,26 @@ def process_job(
             return False
         
         # Insert into Supabase
-        if supabase_client.insert_job(details):
+        inserted = supabase_client.insert_job(details)
+        if inserted:
             logger.info(f"Successfully saved: {job['title']}")
             if details.get('pdf_url'):
                 pdf_source = "Google Drive" if 'drive.google.com' in details['pdf_url'] else "External"
                 logger.info(f"  -> PDF ({pdf_source}): {details['pdf_url'][:60]}...")
             if details.get('blog_article'):
                 logger.info(f"  -> Blog: {len(details['blog_article'])} characters")
+
+            slug_or_id = inserted.get('slug') or inserted.get('id')
+            if slug_or_id:
+                google_ok = notify_new_job(slug_or_id)
+                if google_ok and inserted.get('id'):
+                    try:
+                        from datetime import datetime, timezone
+                        supabase_client.client.table('jobs').update({
+                            'google_indexed_at': datetime.now(timezone.utc).isoformat()
+                        }).eq('id', inserted['id']).execute()
+                    except Exception:
+                        pass
             return True
         
         return False

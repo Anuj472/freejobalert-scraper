@@ -222,21 +222,43 @@ class SmartJobProcessor:
         else:
             logger.warning("⚠️  Blog generation failed")
 
-        # ── STEP 6: Verify — purge any freejobalert leakage from all fields ───
+        # ── STEP 6: Verify — purge any freejobalert leakage & LLM failure text ─
         fja_count = _verify_no_fja(merged)
         if fja_count:
             logger.info(f"✓ Post-LLM verification: removed freejobalert from {fja_count} field(s)")
         else:
             logger.info("✓ Post-LLM verification passed — no freejobalert references found")
 
-        # ── Auto-generate seo_title / meta_description if still missing ───────
+        _sanitize_quality_fields(merged)
+
+        # Normalize category toward canonical portal sectors when clearly applicable
+        merged["category"] = _normalize_category(
+            merged.get("category"),
+            merged.get("title"),
+            merged.get("organization"),
+        )
+
+        # Reject thin/empty shells where both extraction and blog failed
+        has_rich_text = bool(merged.get("blog_article") or merged.get("full_description"))
+        has_actionable_meta = bool(
+            merged.get("apply_url") or merged.get("pdf_url") or merged.get("qualification")
+        )
+        if not has_rich_text and not has_actionable_meta:
+            logger.warning(
+                f"⚠️  Skipping thin/incomplete job row (no content or links): {merged.get('title')}"
+            )
+            return None
+
+        # ── Auto-generate word-boundary seo_title / meta_description if missing ─
         if not merged.get("seo_title") and merged.get("title") and merged.get("organization"):
-            merged["seo_title"] = f"{merged['title'][:45]} – {merged['organization'][:14]}"[:60]
+            raw_seo = f"{merged['title']} - {merged['organization']}"
+            merged["seo_title"] = _truncate_word_boundary(raw_seo, 60)
         if not merged.get("meta_description") and merged.get("title") and merged.get("organization"):
-            merged["meta_description"] = (
+            raw_desc = (
                 f"Apply for {merged['title']} at {merged['organization']}. "
-                f"Check eligibility, vacancies, and last date."
-            )[:150]
+                f"Check eligibility, vacancies, salary, and last date."
+            )
+            merged["meta_description"] = _truncate_word_boundary(raw_desc, 155)
 
         return merged
 
@@ -633,3 +655,89 @@ def _verify_no_fja(data: dict) -> int:
             logger.debug(f"   Removed FJA reference from field: '{key}'")
 
     return modified
+
+
+_FAILED_EXTRACTION_RE = re.compile(
+    r'(?:job|notification|recruitment)\s+(?:notification\s+|information\s+)?'
+    r'(?:not\s+found|not\s+available|unavailable)|'
+    r'no\s+(?:specific\s+|valid\s+)?(?:job|recruitment)\s+(?:information|details)|'
+    r'(?:does|did)\s+not\s+contain\s+any\s+(?:specific\s+|valid\s+)?(?:job|recruitment)|'
+    r'contains\s+no\s+(?:specific\s+)?(?:job|recruitment)|'
+    r'no\s+recruitment\s+details|internal\s+document|'
+    r'in\s+the\s+(?:provided|source)\s+(?:text|content)',
+    re.IGNORECASE,
+)
+
+
+def _truncate_word_boundary(text: str, max_len: int) -> str:
+    text = re.sub(r'\s+', ' ', (text or '')).strip()
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    last_space = cut.rfind(' ')
+    if last_space > int(max_len * 0.6):
+        cut = cut[:last_space]
+    return cut.rstrip(' ,;:-–|')
+
+
+def _clean_blog_html(raw_html: str) -> str:
+    html = (raw_html or '').strip()
+    html = re.sub(r'^```(?:html)?\s*', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'\s*```$', '', html).strip()
+    body_match = re.search(r'<body\b[^>]*>([\s\S]*?)(?:</body>|$)', html, flags=re.IGNORECASE)
+    if body_match:
+        html = body_match.group(1)
+    html = re.sub(r'<!DOCTYPE[^>]*>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'<head\b[^>]*>[\s\S]*?</head>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'<title\b[^>]*>[\s\S]*?</title>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'<style\b[^>]*>[\s\S]*?</style>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'</?(?:html|head|body|meta|link|base)\b[^>]*>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'<(/?)h1\b', r'<\1h2', html, flags=re.IGNORECASE)
+    return html.strip()
+
+
+def _sanitize_quality_fields(data: dict) -> None:
+    """Strip LLM failure responses and outer HTML document wrappers before DB insert."""
+    for text_field in ('full_description', 'seo_title', 'meta_description'):
+        val = data.get(text_field)
+        if isinstance(val, str) and _FAILED_EXTRACTION_RE.search(val):
+            logger.warning(f"   Dropped failed LLM output in '{text_field}'")
+            data.pop(text_field, None)
+
+    blog = data.get('blog_article')
+    if isinstance(blog, str):
+        cleaned_blog = _clean_blog_html(blog)
+        if _FAILED_EXTRACTION_RE.search(cleaned_blog[:600]):
+            logger.warning("   Dropped failed LLM output in 'blog_article'")
+            data.pop('blog_article', None)
+        else:
+            data['blog_article'] = cleaned_blog
+
+
+def _normalize_category(
+    raw_category: Optional[str],
+    title: Optional[str],
+    organization: Optional[str],
+) -> str:
+    """Align scraped categories with freegovtjobinfo2 canonical sector names when possible."""
+    cat = (raw_category or '').strip()
+    low = cat.lower()
+    combined = f"{title or ''} {organization or ''} {cat}".lower()
+
+    if low in ('bank', 'banking') or any(k in combined for k in ('ibps', 'sbi ', 'rbi ', 'nabard', 'grameen bank', 'bank of ')):
+        return 'Banking'
+    if low in ('railway', 'railways') or any(k in combined for k in ('rrb ', 'rrc ', 'railway', 'metro rail')):
+        return 'Railways'
+    if low in ('defence', 'defense', 'police') or any(k in combined for k in ('indian army', 'indian navy', 'air force', 'agniveer', 'bsf', 'crpf', 'cisf', 'itbp', 'police')):
+        return 'Defence'
+    if low == 'ssc' or re.search(r'\bssc\b', combined):
+        return 'SSC'
+    if low == 'upsc' or re.search(r'\bupsc\b', combined):
+        return 'UPSC'
+    if low in ('teaching', 'education') or any(k in combined for k in ('teacher', 'professor', 'lecturer', 'kvs', 'nvs', 'tgt', 'pgt')):
+        return 'Teaching'
+    if low in ('healthcare', 'medical') or any(k in combined for k in ('aiims', 'esic', 'nurse', 'nursing', 'medical officer', 'pharmacist', 'doctor')):
+        return 'Medical'
+    if low in ('engineering', 'technical') or any(k in combined for k in ('junior engineer', 'assistant engineer', 'isro', 'drdo', 'barc')):
+        return 'Engineering'
+    return cat or 'Central Govt'
